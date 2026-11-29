@@ -1,6 +1,6 @@
 # TechConnect API Reference
 
-This reference is checked against the current implementation on the `main` branch. HTTP route registration is defined in `Backend/src/server.js` and `Backend/src/routes/`; controllers, validators, services, models, and middleware define the request, response, and access behavior described below.
+This reference is based on static inspection of the `main` branch. HTTP route registration is defined in `Backend/src/server.js` and `Backend/src/routes/`; controllers, validators, services, models, and middleware define the request, response, and access behavior described below. A blocking parse-time defect in `Backend/src/services/booking.service.js` currently prevents the backend from loading from this source snapshot; see **Source-level runtime blocker** below. Therefore, the route table reflects source registrations and wiring, not successful live endpoint tests.
 
 ## Base URL
 
@@ -13,8 +13,8 @@ The server listens on the `PORT` environment variable when supplied; otherwise t
 ## Request format and authentication
 
 - Send JSON request bodies with `Content-Type: application/json`.
-- Protected REST routes accept either the JWT in the `token` cookie or an `Authorization: Bearer <JWT>` header.
-- Login and successful email verification set the `token` cookie. The cookie expiry is 12 hours.
+- Protected REST routes accept either the JWT in the `token` cookie or an `Authorization: Bearer <JWT>` header. If an `Authorization` header is present, it takes precedence; a malformed header returns `401` even when a valid cookie is also present.
+- Login and successful email verification set the `token` cookie. The cookie expiry is 12 hours; the controllers do not explicitly set `HttpOnly`, `Secure`, or `SameSite` attributes.
 - Browser clients using the cookie must send credentialed requests (for example, Axios `withCredentials: true`).
 - The authentication middleware rejects missing, invalid, expired, deleted-user, or unverified-user credentials with HTTP `401`.
 - Role middleware returns HTTP `403` when the authenticated account does not have an allowed role.
@@ -30,6 +30,11 @@ Roles used by the implementation:
 The two bootstrap routes use the `x-admin-setup-key` request header instead of JWT authentication. A missing header returns `401`; an invalid header returns `403`. Never put the header's configured value in this document or in public examples.
 
 Responses are not wrapped in one global format. The response envelope and status code below are the ones returned by each controller. Most controller-caught validation and service errors use JSON `{ "message": "..." }`, but some routes use `success` fields or other response properties as documented.
+
+
+## Source-level runtime blocker
+
+The current `main` source contains two top-level `const updateNegotiatedPrice` declarations in `Backend/src/services/booking.service.js` (currently around lines 622 and 671). Duplicate lexical declarations cause a JavaScript parse-time `SyntaxError`. `Backend/src/server.js` imports this service directly, so the backend cannot start from this exact source snapshot until the duplicate is resolved. This review did not modify application code; all HTTP paths below are confirmed from static route/controller wiring, but live availability and runtime responses are unverified while this blocker remains.
 
 ## General
 
@@ -63,7 +68,7 @@ Signup and reset-password password requirements are enforced by the auth validat
 | PUT | `/workers/availability` | Worker | Body: `{ "isAvailable": boolean }` | 200: `{ message, isAvailable }` | 400: `{ message }`. Only an approved, verified worker can change availability. |
 | PUT | `/workers/editprofile` | Worker | Body may include `category`, `shopName`, `shopAddress`, `skills`, `certifications`, `workingHours`, `location` | 200: `{ message, worker }` | 400: `{ message }`. Only the listed profile fields are applied. Use the dedicated availability endpoint to change `isAvailable`. |
 | PUT | `/workers/profile/resubmit` | Authenticated (no route-level role guard) | No body | 200: `{ message, worker }` | 400: `{ message }`. The authenticated user's profile must exist and currently be rejected; resubmission resets it to pending. |
-| GET | `/workers/nearby` | Customer | Query: required positive `maxDistance` in meters; optional `skill`, `category` | 200: `{ workers }` | 400: `{ message }`. Uses the customer's saved GeoJSON location; a customer profile/location is required. Results include worker/user IDs, name, category, shop details, skills, rating summary, and distance. |
+| GET | `/workers/nearby` | Customer | Query: required positive `maxDistance` in meters; optional `skill`, `category` | 200: `{ workers }` | 400: `{ message }`. Uses the customer's saved GeoJSON location; a customer profile/location is required. Results include worker/user IDs, name, category, shop details, skills, rating summary, and `distance` in kilometres. Optional skill/category filters are case-insensitive exact matches. |
 | GET | `/workers/pending` | Cooperative admin | No body | 200: `{ message, workers }` | 400: `{ message }`. Scoped to the admin's active cooperative-admin profile/cooperative. |
 | PUT | `/workers/:workerId/verify` | Cooperative admin | Path `workerId` is the Worker document ID; no body | 200: `{ message, worker }` | 400: `{ message }`. Worker must belong to the admin's cooperative and must not already be approved/rejected. |
 | PUT | `/workers/:workerId/reject` | Cooperative admin | Path `workerId` is the Worker document ID. Body: `{ "reason": "..." }` | 200: `{ message, worker }` | 400: `{ message }`. Rejection reason is required and limited to 1,000 characters. |
@@ -86,7 +91,7 @@ The profile creation body accepts:
 - `shopName`: optional string, maximum 100 characters.
 - `shopAddress`: optional string, maximum 300 characters.
 
-The service name stored in each worker skill is derived from the selected service record; clients submit `serviceId`, not a trusted skill name. The profile-update route accepts the profile fields listed in its table, but schedule-specific validation is strongest on the dedicated PATCH working-hours route.
+The service name stored in each worker skill is derived from the selected service record; clients submit `serviceId`, not a trusted skill name. The profile-update route accepts the profile fields listed in its table, but schedule-specific validation is strongest on the dedicated PATCH working-hours route. Profile creation requires `workingHours` to be an array; the validator checks day names, while the model supplies defaults for omitted `isWorking`, `startTime`, and `endTime` values.
 
 ## Customers — `/customers`
 
@@ -103,7 +108,7 @@ When supplied, `phone` must be a 10-digit Indian mobile number beginning with 6�
 | Method | Endpoint | Access | Request / query | Success response | Errors / behavior |
 |---|---|---|---|---|---|
 | POST | `/bookings` | Customer | Body described below | 201: `{ message, booking }` | 400: `{ message }`. Checks worker verification/availability, active service, same cooperative, worker skill, working hours, future schedule, and booking overlaps. |
-| GET | `/bookings/worker` | Worker | Query: optional `status`, `upcoming`, `page`, `limit` | 200: `{ success, bookings, pagination }` | 400 for invalid status; server errors return a message response. |
+| GET | `/bookings/worker` | Worker | Query: optional `status`, `upcoming`, `page`, `limit` | 200: `{ success, bookings, pagination }` | 400 for invalid status. On caught service errors, the controller calls `next(error)` and then also attempts to send a 500 JSON message; because no custom Express error middleware is registered, the final error response is not reliably established from this source. |
 | PUT | `/bookings/:bookingId/status` | Worker | Body: `{ "status": "accepted" }` or `{ "status": "rejected" }` | 200: `{ message, booking }`; acceptance also includes `automaticallyRejected` | 400: `{ message }`. Only the assigned worker can act on a pending booking. Accepting a fixed-price booking changes it to `in_progress`; accepting a negotiable booking changes it to `accepted` until both parties agree on a price. Both reserve the worker's time and trigger conflict checks. Overlapping pending requests are automatically rejected. |
 | PUT | `/bookings/:bookingId/cancel` | Customer | No body | 200: `{ message, booking }` | 400: `{ message }`. Only the booking's customer can cancel. Cancellation is allowed while status is `pending`, or during an accepted negotiable booking while its pricing status is `pending`, `proposed`, or `countered`. |
 | PUT | `/bookings/:bookingId/service-done` | Worker | No body | 200: `{ message, booking }` | 400: `{ message }`. Assigned worker only; booking must be `in_progress` with a finalized positive price. Sets `serviceCompletedAt` and payment status to `awaiting`. Repeating the request after completion is treated as already marked. |
@@ -112,12 +117,12 @@ When supplied, `phone` must be a 10-digit Indian mobile number beginning with 6�
 | GET | `/bookings/customer` | Customer | No body | 200: `{ bookings }` | 400: `{ message }`. Each returned booking includes a `rating` property containing the rating or null. |
 | GET | `/bookings/worker/dashboard` | Worker | No body | 200: `{ success, message, data }` | 500: `{ success: false, message }`. Data contains total, pending, active, and completed booking counts plus total earnings. |
 | GET | `/bookings/worker/earnings` | Worker | No body | 200: `{ success, message, data }` | 500: `{ success: false, message }`. Data contains `lifetime`, `currentMonth`, and `previousMonth` earnings and completed-booking counts. |
-| POST | `/bookings/:bookingId/negotiation/offer` | Worker | Body: `{ "amount": number }` | 200: `{ message, booking }` | 400: `{ message }`. Assigned worker only; submits the initial positive offer on an accepted negotiable booking. It does not finalize the booking price. |
-| POST | `/bookings/:bookingId/negotiation/counter` | Customer or worker (assigned participant only) | Body: `{ "amount": number }` | 200: `{ message, booking }` | 400: `{ message }`. Only the recipient of the current offer can counter it. Maximum 10 counteroffers; the initial offer is not counted. |
+| POST | `/bookings/:bookingId/negotiation/offer` | Worker | Body: `{ "amount": number }` (controller also accepts `price` as a fallback alias; `amount` takes precedence) | 200: `{ message, booking }` | 400: `{ message }`. Assigned worker only; submits the initial positive offer on an accepted negotiable booking. The controller requires a JSON number greater than zero, not a numeric string. It does not finalize the booking price. |
+| POST | `/bookings/:bookingId/negotiation/counter` | Customer or worker (assigned participant only) | Body: `{ "amount": number }` | 200: `{ message, booking }` | 400: `{ message }`. `amount` must be a JSON number greater than zero. Only the recipient of the current offer can counter it. Maximum 10 counteroffers; the initial offer is not counted. |
 | POST | `/bookings/:bookingId/negotiation/accept` | Customer or worker (assigned participant only) | No body | 200: `{ message, booking }` | 400: `{ message }`. Only the recipient of the current offer can accept it. The accepted amount becomes the final `price`, `pricingStatus` becomes `agreed`, and booking status becomes `in_progress`. |
 | POST | `/bookings/:bookingId/negotiation/reject` | Customer or worker (assigned participant only) | No body | 200: `{ message, booking }` | 400: `{ message }`. Only the recipient of the current offer can reject it; booking and pricing statuses become `rejected`. |
-| PUT | `/bookings/:bookingId/chat/price` | Worker | Body: `{ "price": number }` (legacy) | 200: `{ message, booking }` | 400: `{ message }`. Compatibility route for the initial worker offer; it now creates a proposal and no longer marks the price agreed automatically. |
-| GET | `/bookings/:bookingId/chat/booking` | Customer or worker (assigned participant only) | No body | 200: `{ success, booking }` | 403: `{ success: false, message }`. Chat summary is available after acceptance, while in progress, and after completion. |
+| PUT | `/bookings/:bookingId/chat/price` | Worker | Body: `{ "price": number }` or `{ "amount": number }` (legacy; `amount` takes precedence if both are supplied) | 200: `{ message, booking }` if the service loads | 400: `{ message }` from the controller. The controller is wired to the initial-offer proposal handler. Runtime behavior is unverified in the current source snapshot because `booking.service.js` has a duplicate declaration that prevents the module from loading. |
+| GET | `/bookings/:bookingId/chat/booking` | Customer or worker (assigned participant only) | No body | 200: `{ success, booking }` where `booking` contains `_id`, `price`, `priceType`, `pricingStatus`, `counterOfferCount`, `negotiation` (`currentOffer`, `history`), `quantity`, `status`, `paymentStatus`, and `serviceCompletedAt` | 403: `{ success: false, message }`. Chat summary is available after acceptance, while in progress, and after completion. |
 | GET | `/bookings/:bookingId/chat/messages` | Customer or worker (assigned participant only) | No body | 200: `{ success, messages }` | 403: `{ success: false, message }`. Returns up to 300 messages in chronological order. |
 | POST | `/bookings/:bookingId/chat/messages` | Customer or worker (assigned participant only) | Body: `{ "content": "..." }` | 201: `{ success, message }` | 400: `{ success: false, message }`. Message must be non-empty and no longer than 2,000 characters. |
 
@@ -141,7 +146,7 @@ Required body fields:
 Validation and booking rules:
 
 - `workerId` and `serviceId` must be valid MongoDB ObjectId strings.
-- `skillName` is required and limited to 100 characters.
+- `skillName` is required by the request validator and limited to 100 characters, but the booking service ignores the submitted value and stores the matched worker skill's name from the selected service record.
 - `quantity` must be a positive finite number at validation time and an integer in the booking service.
 - For `fixed`, `per_hour`, and `negotiable` pricing, quantity represents hours and must be 1–8.
 - For `per_day` pricing, quantity represents calendar days and must be 1–30. Each selected day reserves an eight-hour interval beginning at the selected start time.
@@ -176,12 +181,12 @@ The chat service requires an approved, verified worker profile and an active coo
 
 | Method | Endpoint | Access | Request / query | Success response | Errors / behavior |
 |---|---|---|---|---|---|
-| POST | `/services/create` | Cooperative admin | Body: `name`, `description` (optional), `category` | 201: `{ message, service }` | 400: `{ message }`. Name and category must be 2–100 characters; description is optional and limited to 500 characters. Cooperative is taken from the authenticated active admin profile. |
+| POST | `/services/create` | Cooperative admin | Body: `name`, `description` (optional), `category` | 201: `{ message, service }` | 400: `{ message }`. Name and category must be 2–100 characters; description is optional and limited to 500 characters. Cooperative is taken from the authenticated active admin profile; duplicate service names in that cooperative are rejected. |
 | GET | `/services` | Customer or worker | Query: optional `cooperativeId`, `category` | 200: `{ message, services }` | 400: `{ message }`. Supplied cooperative ID must be valid; supplied category must be non-empty. Returns active services. |
 | GET | `/services/categories` | Worker | Query: required `cooperativeId` | 200: `{ message, categories }` | 400: `{ message }`. Despite the controller's optional-looking destructuring, the service validates the ID unconditionally, so this query parameter is required. |
 | GET | `/services/:serviceId/workers` | Customer | Query: optional `latitude`, `longitude`, `radiusKm` | 200: `{ message, workers }` | 400: `{ message }`. If either coordinate is supplied, both must be valid. A radius requires both coordinates. Allowed radius values are 1, 2, 4, 6, 8, 10, or 50 km. Workers must be verified and available and must offer the service in the service's cooperative. |
 
-The service-worker response includes worker and user IDs, name, category, shop details, matching skill, skills, certifications, working hours, verification/availability flags, distance when coordinates are supplied, and rating summary.
+The service-worker response includes worker and user IDs, name, category, shop details, matching skill, skills, certifications, working hours, verification/availability flags, `distanceKm` in kilometres when coordinates are supplied (otherwise null), and rating summary.
 
 The admin-managed service catalogue stores service name, description, category, cooperative, creator, and active state. Pricing is stored on each worker skill, not on the service catalogue.
 
@@ -213,13 +218,13 @@ Implementation note: the normal cooperative-admin creation service generates a t
 |---|---|---|---|---|---|
 | POST | `/super-admin/bootstrap` | Admin setup header | Header: `x-admin-setup-key`. Body: `fullName`, `email`, `password` | 201: `{ message, admin }` | 401 if setup header is missing; 403 if invalid; 400 for validation/service errors. Password must be at least 8 characters and contain lowercase, uppercase, number, and symbol. |
 
-This is a setup endpoint. Keep the setup key private and do not publish its configured value.
+This is a setup endpoint. The password is validated through the shared auth password validator as well as the route validator (effective length 8–128, with lowercase, uppercase, number, and symbol). Keep the setup key private and do not publish its configured value.
 
 ## Community services — `/community-services`
 
 | Method | Endpoint | Access | Request | Success response | Errors / behavior |
 |---|---|---|---|---|---|
-| POST | `/community-services` | Cooperative admin | Body: `cooperativeId`, `title`, `description` (optional), `category`, `skillName`, `scheduledAt`, `duration`, `location`, `address` | 201: `{ message, communityService }` | 400: `{ message }`. Title 3–100 chars; optional description max 500; category and skill 2–100; scheduled time must be future; duration must be a positive integer in minutes; address max 200; location must be a valid GeoJSON Point. Admin must belong to the specified cooperative. |
+| POST | `/community-services` | Cooperative admin | Body: `cooperativeId`, `title`, `description` (optional), `category`, `skillName`, `scheduledAt`, `duration`, `location`, `address` | 201: `{ message, communityService }` | 400: `{ message }`. Title 3–100 chars; optional description max 500; category and skill 2–100; scheduled time must be future; duration must be a positive integer in minutes; address max 200; location must be a valid GeoJSON Point. Admin must belong to the specified cooperative. The create service also requires at least one verified worker matching the category and skill, but this lookup is not scoped to that cooperative and does not check worker availability. |
 | GET | `/community-services/available` | Worker | No body | 200: `{ message, communityServices }` | 400: `{ message }`. Worker profile must exist, be verified, and be available. Results are open future opportunities matching the worker's cooperative, category, and skills. |
 
 ## Ratings — `/ratings`
@@ -240,7 +245,7 @@ The Socket.IO server is created in `Backend/src/server.js` on the same HTTP serv
 | `booking-map:leave` | Client to server | No payload or acknowledgement required. | Leaves the active booking-map room. |
 | `booking-chat:join` | Client to server | Payload: `{ bookingId }`; acknowledgement: `{ success }` or `{ success: false, message }`. | Assigned customer or worker; booking chat is available for accepted, in-progress, or completed bookings. |
 | `booking-chat:send` | Client to server | Payload: `{ bookingId, content }`; acknowledgement: `{ success, message }` or error object. | Must have joined the booking chat; content must be non-empty and at most 2,000 characters. Broadcasts `booking-chat:message`. |
-| `booking-chat:update-price` | Client to server | Payload: `{ bookingId, price }`; acknowledgement: `{ success, booking }` or error object. | Legacy event for the assigned worker's initial price proposal after joining the booking chat. It creates a proposal but does not finalize the price. Broadcasts `booking-chat:negotiation`. |
+| `booking-chat:update-price` | Client to server | Payload: `{ bookingId, price }`; acknowledgement: `{ success, booking }` or `{ success: false, message }`. | Legacy event for the assigned worker's initial price proposal after joining the booking chat. The server converts `price` with `Number(...)`, invokes the initial-offer service, and broadcasts `booking-chat:negotiation` with `bookingId`, `price`, `pricingStatus`, `negotiation`, and `counterOfferCount`. Runtime behavior depends on the booking service loading successfully. |
 | `chat:join` | Client to server | Payload: `{ workerId }`; acknowledgement: `{ success }` or `{ success: false, message }`. | Worker/cooperative-admin conversation; worker must be approved and admin must be active in the same cooperative. |
 | `chat:send` | Client to server | Payload: `{ workerId, content }`; acknowledgement: `{ success, message }` or error object. | Must have joined the conversation; content must be non-empty and at most 2,000 characters. Broadcasts `chat:message`. |
 
